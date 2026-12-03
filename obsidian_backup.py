@@ -1,30 +1,32 @@
 """
 Obsidian Vault Backup
 ---------------------
-Pick your Obsidian vault folders, and this tool zips each one and uploads it to
-Cloudflare R2 (or any S3-compatible storage such as Backblaze B2). If a backup with the same name already
-exists in the cloud, you are asked whether to overwrite it.
+Pick your Obsidian vault folders and this tool uploads every file as-is (same folder
+structure, no zip) to Cloudflare R2 or any S3-compatible storage such as Backblaze B2.
+Only new or changed files are uploaded. If files already exist in the cloud and would
+be replaced, you are asked whether to overwrite them.
 
 Build a single exe (on Windows):
     pip install boto3 pyinstaller
     pyinstaller --onefile --windowed --name ObsidianBackup obsidian_backup.py
 """
 import json
+import mimetypes
 import os
 import queue
 import re
-import tempfile
 import threading
-import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
 
 import boto3
+from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 APP_NAME = "ObsidianBackup"
-PREFIX = "obsidian-backups/"  # all backups live under this "folder" in the bucket
+PREFIX = "obsidian-backups/"  # every vault is stored under obsidian-backups/<VaultName>/
 
 
 # --------------------------------------------------------------------------- #
@@ -89,53 +91,80 @@ def make_client(cfg: dict):
     )
 
 
-def backup_key(vault: Path) -> str:
-    return f"{PREFIX}{vault.name}.zip"
+def vault_prefix(vault: Path) -> str:
+    return f"{PREFIX}{vault.name}/"
 
 
-def check_connection(client, bucket: str) -> None:
-    """Raises if the credentials/bucket are wrong. Works with object-scoped tokens."""
-    client.list_objects_v2(Bucket=bucket, MaxKeys=1)
+def list_remote(client, bucket: str, prefix: str) -> dict:
+    """Return {key: object-info} for everything already stored under prefix."""
+    found = {}
+    for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            found[obj["Key"]] = obj
+    return found
 
 
-def remote_info(client, bucket: str, key: str):
-    """Return {'size', 'modified'} if the object exists, else None."""
-    try:
-        head = client.head_object(Bucket=bucket, Key=key)
-        return {"size": head["ContentLength"], "modified": head["LastModified"]}
-    except ClientError as err:
-        code = str(err.response.get("Error", {}).get("Code", ""))
-        if code in ("404", "NoSuchKey", "NotFound"):
-            return None
-        raise
-
-
-def zip_vault(vault: Path, dest: Path, on_progress=None) -> int:
-    """Zip the vault folder into dest. Returns number of files skipped (unreadable)."""
-    files = [Path(r) / f for r, _, names in os.walk(vault) for f in names]
-    skipped = 0
-    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for i, path in enumerate(files, 1):
+def plan_backup(vault: Path, remote: dict):
+    """Compare local files with the cloud. Returns (new, changed, unchanged) lists
+    of (local_path, key, size). A file counts as unchanged when its size matches and
+    it has not been modified since it was uploaded."""
+    prefix = vault_prefix(vault)
+    new, changed, unchanged = [], [], []
+    for folder, _, names in os.walk(vault):
+        for name in names:
+            path = Path(folder) / name
             try:
-                zf.write(path, Path(vault.name) / path.relative_to(vault))
+                st = path.stat()
             except OSError:
-                skipped += 1
-            if on_progress:
-                on_progress(i, len(files))
-    return skipped
+                continue  # unreadable / vanished file
+            key = prefix + path.relative_to(vault).as_posix()
+            item = (path, key, st.st_size)
+            obj = remote.get(key)
+            if obj is None:
+                new.append(item)
+            elif obj["Size"] == st.st_size and obj["LastModified"].timestamp() >= st.st_mtime:
+                unchanged.append(item)
+            else:
+                changed.append(item)
+    return new, changed, unchanged
 
 
-def upload_zip(client, bucket: str, zip_path: Path, key: str, on_progress=None) -> None:
-    total = zip_path.stat().st_size or 1
-    sent = 0
+def upload_files(client, bucket: str, tasks: list, on_progress=None, workers: int = 8) -> list:
+    """Upload (path, key, size) tasks in parallel. Returns a list of (path, error) failures.
+    on_progress(files_done, files_total, bytes_done, bytes_total) may be called from any thread."""
+    total_bytes = max(sum(t[2] for t in tasks), 1)
+    lock = threading.Lock()
+    state = {"bytes": 0, "files": 0}
+    transfer = TransferConfig(use_threads=False)  # we already parallelise across files
 
-    def cb(n):
-        nonlocal sent
-        sent += n
+    def report():
         if on_progress:
-            on_progress(min(sent, total), total)
+            on_progress(state["files"], len(tasks), min(state["bytes"], total_bytes), total_bytes)
 
-    client.upload_file(str(zip_path), bucket, key, Callback=cb)
+    def on_bytes(n):
+        with lock:
+            state["bytes"] += n
+        report()
+
+    def send(path: Path, key: str):
+        ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        client.upload_file(
+            str(path), bucket, key,
+            ExtraArgs={"ContentType": ctype}, Callback=on_bytes, Config=transfer,
+        )
+
+    failed = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(send, p, k): p for p, k, _ in tasks}
+        for fut in as_completed(futures):
+            try:
+                fut.result()
+            except Exception as err:  # keep uploading the other files
+                failed.append((futures[fut], str(err)))
+            with lock:
+                state["files"] += 1
+            report()
+    return failed
 
 
 def human_size(n: float) -> str:
@@ -310,32 +339,33 @@ def main() -> None:
 
     # ---- backup ---------------------------------------------------------- #
     def worker(client, jobs):
-        done, failed = 0, 0
-        for vault, key in jobs:
-            tmp = None
+        done, failed_vaults = 0, 0
+        for vault, tasks in jobs:
+            last = {"pct": -1}
+
+            def on_progress(files, total_files, sent, total, name=vault.name):
+                pct = int(sent * 100 / total)
+                if pct != last["pct"] or files == total_files:
+                    last["pct"] = pct
+                    events.put(("progress", pct))
+                    events.put(("status", f"Uploading '{name}': {files}/{total_files} files"))
+
             try:
-                fd, tmp = tempfile.mkstemp(suffix=".zip", prefix="obsidian_")
-                os.close(fd)
-                events.put(("status", f"Compressing '{vault.name}'…"))
-                skipped = zip_vault(
-                    vault, Path(tmp), lambda i, n: events.put(("progress", i * 100 / max(n, 1)))
-                )
-                if skipped:
-                    events.put(("log", f"  {skipped} file(s) in '{vault.name}' could not be read and were skipped."))
-                events.put(("status", f"Uploading '{vault.name}'…"))
-                upload_zip(
-                    client, cfg["bucket"], Path(tmp), key,
-                    lambda s, t: events.put(("progress", s * 100 / t)),
-                )
-                events.put(("log", f"✔ {vault.name} uploaded ({human_size(Path(tmp).stat().st_size)})."))
-                done += 1
-            except Exception as err:  # keep going with the other vaults
+                events.put(("status", f"Uploading '{vault.name}' ({len(tasks)} files)…"))
+                failures = upload_files(client, cfg["bucket"], tasks, on_progress)
+                if failures:
+                    failed_vaults += 1
+                    events.put(("log", f"✘ {vault.name}: {len(failures)} of {len(tasks)} files failed."))
+                    for path, err in failures[:3]:
+                        events.put(("log", f"    {path.name}: {err}"))
+                else:
+                    size = human_size(sum(t[2] for t in tasks))
+                    events.put(("log", f"✔ {vault.name}: {len(tasks)} files uploaded ({size})."))
+                    done += 1
+            except Exception as err:
                 events.put(("log", f"✘ {vault.name} failed: {err}"))
-                failed += 1
-            finally:
-                if tmp and os.path.exists(tmp):
-                    os.remove(tmp)
-        events.put(("finished", done, failed))
+                failed_vaults += 1
+        events.put(("finished", done, failed_vaults))
 
     def start_backup():
         if not is_configured(cfg):
@@ -351,25 +381,43 @@ def main() -> None:
         try:
             client = make_client(cfg)
             jobs = []
+            root.config(cursor="watch")
             for vault in selected:
                 if not vault.is_dir():
                     write_log(f"✘ {vault} no longer exists - skipped.")
                     continue
-                key = backup_key(vault)
-                info = remote_info(client, cfg["bucket"], key)
-                if info:
-                    when = info["modified"].astimezone().strftime("%Y-%m-%d %H:%M")
-                    if not messagebox.askyesno(
+                status.set(f"Checking '{vault.name}'…")
+                root.update_idletasks()
+                remote = list_remote(client, cfg["bucket"], vault_prefix(vault))
+                new, changed, same = plan_backup(vault, remote)
+
+                if not new and not changed:
+                    write_log(f"✔ {vault.name} is already up to date ({len(same)} files).")
+                    continue
+                if changed:  # existing cloud files would be replaced -> ask first
+                    newest = max(o["LastModified"] for o in remote.values())
+                    sample = "\n".join(f"   • {p.relative_to(vault).as_posix()}" for p, _, _ in changed[:5])
+                    more = f"\n   …and {len(changed) - 5} more" if len(changed) > 5 else ""
+                    root.config(cursor="")
+                    answer = messagebox.askyesno(
                         "Backup already exists",
-                        f"A backup of '{vault.name}' already exists in the cloud\n"
-                        f"({human_size(info['size'])}, last updated {when}).\n\nOverwrite it?",
-                    ):
+                        f"'{vault.name}' is already in the cloud ({len(remote)} files, "
+                        f"{human_size(sum(o['Size'] for o in remote.values()))}, "
+                        f"last updated {newest.astimezone().strftime('%Y-%m-%d %H:%M')}).\n\n"
+                        f"Overwrite {len(changed)} changed file(s) and add {len(new)} new file(s)?\n"
+                        f"({len(same)} unchanged files will be skipped)\n\n{sample}{more}",
+                    )
+                    root.config(cursor="watch")
+                    if not answer:
                         write_log(f"– {vault.name} skipped (kept existing backup).")
                         continue
-                jobs.append((vault, key))
+                jobs.append((vault, new + changed))
         except (ClientError, BotoCoreError) as err:
+            root.config(cursor="")
             messagebox.showerror("Cloud error", f"Could not reach the cloud storage:\n\n{err}")
             return
+        finally:
+            root.config(cursor="")
 
         if not jobs:
             status.set("Nothing to upload.")
