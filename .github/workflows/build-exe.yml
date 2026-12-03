@@ -1,11 +1,15 @@
 # Put this file at .github/workflows/build-exe.yml in your GitHub repository.
-# It builds ObsidianBackup.exe on GitHub's Windows servers - no Python needed on your PC.
+# It builds ObsidianBackup.exe on GitHub's Windows servers and publishes it
+# on the repository's Releases page. No Python needed on your PC.
 name: Build Windows exe
 
 on:
   workflow_dispatch:   # adds a "Run workflow" button in the Actions tab
   push:
     branches: [main]
+
+permissions:
+  contents: write      # lets the workflow create a release
 
 jobs:
   build:
@@ -17,7 +21,11 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller
       - run: pyinstaller --onefile --windowed --clean --name ObsidianBackup obsidian_backup.py
-      - uses: actions/upload-artifact@v4
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
         with:
-          name: ObsidianBackup-windows
-          path: dist/ObsidianBackup.exe
+          tag_name: v1.0.${{ github.run_number }}
+          name: Obsidian Backup v1.0.${{ github.run_number }}
+          body: Download **ObsidianBackup.exe** below and double-click it. No installation needed.
+          files: dist/ObsidianBackup.exe
